@@ -16,6 +16,12 @@
  * 正在跑的会话与**当前正在使用的会话**一律拒绝删除：前者由官方的
  * `workspace/session-activity` 判定（与官方归档同一条判据），后者是
  * `process.env.DSH_SESSION_ID`。
+ *
+ * 目录删掉之后还要发一条 `api-session/removed`（`host.announceRemoved()`）：侧边栏那份
+ * 会话清单是客户端连接时拉的快照，宿主删目录它不会自己更新。删除又会先取消归档、再摘
+ * 工作区记账 —— 归档集合一摘，旧行重新可见；工作区记账一摘，它就被 `groupByWorkspace()`
+ * 收进 **未分组**。这条事件是 DSH 自己 `session/disposed` 也在用的移除 relay，客户端收到
+ * 即从清单里删掉该行（详见 `session-manager.ts` 的 `announceRemoved()`）。
  */
 import { promises as fsp } from "node:fs";
 import { messageOf } from "./fs-utils.js";
@@ -31,6 +37,8 @@ export interface DeleteHost {
 	scanSessionDirs(): Promise<Map<string, SessionDirInfo>>;
 	findWorkspaceOf(sessionId: string): WorkspaceLike | undefined;
 	sessionActivity(sessionId: string): Promise<unknown[]>;
+	/** 通知客户端把这一行从侧边栏清单里去掉（见文件头）。 */
+	announceRemoved(sessionId: string): void;
 }
 
 /**
@@ -75,6 +83,11 @@ export async function deleteSessions(host: DeleteHost, ids: string[]): Promise<M
 		// 会话目录整个删掉（这是唯一不可逆的一步）。
 		await fsp.rm(info.dir, { recursive: true, force: true });
 		steps.push("delete");
+
+		// 删成功之后才通知客户端（失败时清单保持原样，用户还能重试）；先于投影缓存，
+		// 让侧边栏尽早掉行 —— 缓存删不掉不影响这条通知。
+		host.announceRemoved(sessionId);
+		steps.push("removed");
 
 		// 投影缓存是 DSH 自己的文件（`storages/session_projcache/sessions/<id>.json`）：
 		// 会话都没了，留着一份标题 / cwd 的缓存只会在下次重建列表时对不上。

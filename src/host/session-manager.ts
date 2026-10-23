@@ -105,6 +105,34 @@ export class SessionManager {
 	}
 
 	/**
+	 * 告诉所有已连接的客户端"这个会话已经不在清单里了"。
+	 *
+	 * ── 为什么必须发（这是"删掉的会话出现在侧边栏未分类区"的根因）──
+	 *
+	 * DSH 侧边栏的会话列表是**连接时拉的一份快照**（`api-session.list` →
+	 * `sessionQuery.listSessions()`），插件的 `delete` 在宿主侧删目录、摘工作区记账，
+	 * 客户端那份快照完全不知道。删除又会先取消归档、再摘工作区记账：归档集合一摘，
+	 * 原本被归档过滤藏起来的那一行重新可见；工作区记账一摘，`groupByWorkspace()` 又把它
+	 * 判成"不属于任何工作区"，收进 **未分组**（locale key `group.ungrouped`）——
+	 * 用户看到的就是"直接删掉的会话跑到未分类里了"。从「已归档」里删会话时最容易撞上。
+	 *
+	 * 事件名与载荷照抄 DSH 自己的 `session/disposed` relay
+	 * （`@deepseek-ai/dsh-api-session-controller` 里 `ctx.emit("api-session/removed", session.id)`）：
+	 * 客户端 `handleSessionRemoved()` 收到后从 summaries 里删掉该行，未分组里自然不会再有它。
+	 * 这条名字同时在 `@deepseek-ai/dsh-api-remotes` 的远程事件允许列表里，属于跨半区契约，
+	 * 不是私有实现细节。
+	 *
+	 * 监听器抛错不能让删除结果变成失败（目录已经删了，没有回滚），所以这里只记警告。
+	 */
+	announceRemoved(sessionId: string): void {
+		try {
+			this.ctx.emit("api-session/removed", sessionId);
+		} catch (error) {
+			this.ctx.logger?.warn(`session-curator: api-session/removed relay failed for ${sessionId}: ${messageOf(error)}`);
+		}
+	}
+
+	/**
 	 * 一个会话的完整只读事实。
 	 *
 	 * 两件事互不依赖（投影缓存、磁盘体积），所以并发拿：单条的耗时从"两次串行 IO"

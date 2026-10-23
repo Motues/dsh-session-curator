@@ -21,7 +21,9 @@
  * 最后一段换到**临时 DSH_HOME**，用一个按 `dsh-workspace` 真实语义最小化实现的假 registry
  * 真跑一遍 `delete`（物理删除），断言的是"删除之后会话目录必须真的没了，而且归档 / 置顶 /
  * 工作区三处记账也必须清干净"——后者是"删掉之后 archivedSessionIds 里还留着 id、DSH 一直
- * 以为它归档着"那种永久幽灵的回归测试。
+ * 以为它归档着"那种永久幽灵的回归测试。删除成功还必须发 `api-session/removed`：客户端那份
+ * 会话清单是连接时的快照，少了这条事件，被摘掉工作区记账的旧行会从原分组掉进 **未分组**
+ * （"删掉的会话出现在侧边栏未分类里"的回归测试）；被拒绝的项一条都不许发。
  *
  * 用法：`node scripts/smoke.mjs`（可用 `DSH_HOME` 指定别的 home）。
  */
@@ -93,6 +95,9 @@ const ctx = {
 		}
 	},
 	workspaceRegistry: registry,
+	// 这条假 ctx 只跑只读 / 归档端点，不会走到删除；`emit` 仍然给上，
+	// 与真实 cordis ctx 的形状保持一致（删除语义的断言在下面的独立实例里）。
+	emit: () => {},
 	effect: (callback) => {
 		const dispose = callback();
 		if (typeof dispose === "function") disposers.push(dispose);
@@ -320,8 +325,11 @@ const CURRENT = "session-smoke-current";
  * `groupByWorkspace()`：客户端 list 里认得、且不属于任何工作区、且**不在归档集合**里的会话，
  * 会被收进 **未分组**（locale key `group.ungrouped`）。
  *
- * 物理删除之后这个判定只用来验证"记账清干净了"：目录已经删掉，而客户端那份 list 是旧快照
- * （插件拿不到它的写接口），所以这里只断言归档集合与工作区记账都不再包含它。
+ * 客户端那份 list 是连接时拉取的快照，宿主删目录它不会自己更新；而插件删会话时会先摘
+ * 工作区记账 —— 只做这一半的话，旧行就会从原分组掉进 **未分组**（"删掉的会话出现在
+ * 未分类里"）。所以删除成功之后宿主还发一条 `api-session/removed`（DSH 自己的
+ * `session/disposed` 用的同一条 relay），下面的 `clientListAfterRemoval()` 就模拟
+ * "客户端收到这条事件之后的 list"：归属应当直接变成 `absent`，而不是 `ungrouped`。
  */
 function sidebarBucket(sessionId, clientList, workspaces, archived) {
 	if (!clientList.includes(sessionId)) return "absent";
@@ -374,10 +382,14 @@ function fakeRegistry(sessionIds) {
  *
  * `activeIds` 里的会话在 `workspace/session-activity` 上被报成"正在跑"：删除端点必须
  * 逐项拒绝它（与官方归档同一条活动判据）。
+ *
+ * `events` 记录宿主 ctx.emit 出去的一切：删除成功时必须有 `api-session/removed`，
+ * 被拒绝的项一条都不能有（否则客户端会把还在磁盘上的会话从侧边栏抹掉）。
  */
 function mount(registry, activeIds = []) {
 	const localRoutes = new Map();
 	const localDisposers = [];
+	const events = [];
 	apply({
 		connection: {
 			fetch: {
@@ -390,6 +402,9 @@ function mount(registry, activeIds = []) {
 			}
 		},
 		workspaceRegistry: registry,
+		emit: (event, ...args) => {
+			events.push({ event, args });
+		},
 		effect: (callback) => {
 			const dispose = callback();
 			if (typeof dispose === "function") localDisposers.push(dispose);
@@ -398,7 +413,7 @@ function mount(registry, activeIds = []) {
 		waterfall: async (name, payload) => (activeIds.includes(payload.sessionId) ? [{ id: "run" }] : []),
 		logger: { warn: () => {} }
 	});
-	return { disposers: localDisposers, invoke: invokerFor(localRoutes) };
+	return { disposers: localDisposers, invoke: invokerFor(localRoutes), events };
 }
 
 async function seedSession(sessionId, title) {
@@ -427,10 +442,15 @@ try {
 	registry2.archivedSessionIds = [ARCHIVED];
 	registry2.pinnedSessionIds = [PINNED];
 	const plugin = mount(registry2, [RUNNING]);
-	// 客户端那份会话列表是实时快照：目录删了它也不会自己掉 —— 五条都还在（这就是下面
-	// 只断言"记账里没有它"、而不断言"侧边栏里没有它"的原因）。
+	// 客户端那份会话列表是连接时拉取的快照：五条都在里面，删目录本身不会让它掉行。
+	// `api-session/removed` 是唯一能让它掉行的信号 —— 下面按"收到事件之后"的 list 判归属。
 	const clientList = [ARCHIVED, ORDINARY, PINNED, RUNNING, CURRENT];
-	const bucketOf = (sessionId) => sidebarBucket(sessionId, clientList, registry2.workspaces, registry2.archivedSessionIds);
+	const removedIds = () => plugin.events.filter((entry) => entry.event === "api-session/removed").map((entry) => entry.args[0]);
+	const clientListAfterRemoval = () => {
+		const removed = new Set(removedIds());
+		return clientList.filter((sessionId) => !removed.has(sessionId));
+	};
+	const bucketOf = (sessionId) => sidebarBucket(sessionId, clientListAfterRemoval(), registry2.workspaces, registry2.archivedSessionIds);
 
 	check("an archived session is hidden from the sidebar beforehand", bucketOf(ARCHIVED) === "archived", bucketOf(ARCHIVED));
 
@@ -475,6 +495,17 @@ try {
 	);
 	check("it is unarchived first (no permanent ghost id)", archivedSteps.includes("unarchive"), `steps=[${archivedSteps.join(",")}]`);
 	check(
+		"it announces the removal only after the directory is gone",
+		archivedSteps.includes("delete") && archivedSteps.includes("removed"),
+		`steps=[${archivedSteps.join(",")}]`
+	);
+	check(
+		"the client receives api-session/removed for the deleted id",
+		removedIds().includes(ARCHIVED),
+		`removed=[${removedIds().join(",")}]`
+	);
+	check("the sidebar row is absent, not relocated into 未分组", bucketOf(ARCHIVED) === "absent", bucketOf(ARCHIVED));
+	check(
 		"the archive bookkeeping drops the id",
 		!registry2.archivedSessionIds.includes(ARCHIVED),
 		`archived=[${registry2.archivedSessionIds.join(",")}]`
@@ -514,12 +545,14 @@ try {
 		JSON.stringify(deletedCurrent.value.results[0])
 	);
 	check("and its directory is left alone", existsSync(join(sessionDirOf(CURRENT), "session.jsonl")));
+	check("a refused session is not announced as removed", !removedIds().includes(CURRENT), `removed=[${removedIds().join(",")}]`);
 	delete process.env.DSH_SESSION_ID;
 	if (realSessionId !== undefined) process.env.DSH_SESSION_ID = realSessionId;
 	// 不再"正在使用"之后就能删掉：也顺带证明拒绝的依据就是那个环境变量。
 	const deletedCurrentAgain = await plugin.invoke("delete", { ids: [CURRENT] });
 	check("once it is no longer the current session it deletes normally", deletedCurrentAgain.value.results[0]?.ok === true);
 	check("and then its directory is gone", !existsSync(sessionDirOf(CURRENT)));
+	check("only then is the removal announced", removedIds().includes(CURRENT), `removed=[${removedIds().join(",")}]`);
 
 	// ── 正在跑的会话：逐项拒绝，同一批里的其余项不受影响 ───────────────────
 	const deletedRunning = await plugin.invoke("delete", { ids: [RUNNING, ORDINARY] });
@@ -538,6 +571,12 @@ try {
 		`running=${existsSync(sessionDirOf(RUNNING))}`
 	);
 	check("the ordinary session in the same batch really went away", !existsSync(sessionDirOf(ORDINARY)));
+	check(
+		"the refused session is not announced; the successful one in the same batch is",
+		!removedIds().includes(RUNNING) && removedIds().includes(ORDINARY),
+		`removed=[${removedIds().join(",")}]`
+	);
+	check("the running session stays in its sidebar group", bucketOf(RUNNING) === "workspace", bucketOf(RUNNING));
 
 	// 未知 id 一律是逐项失败，不是传输层异常。
 	const missingId = await plugin.invoke("delete", { ids: ["session-not-there"] });
@@ -545,6 +584,11 @@ try {
 		"deleting an unknown session reports a per-item failure",
 		missingId.value.results[0]?.ok === false && String(missingId.value.results[0]?.reason).includes("找不到"),
 		JSON.stringify(missingId.value.results[0])
+	);
+	check(
+		"an unknown id never triggers a removal announcement",
+		!removedIds().includes("session-not-there"),
+		`removed=[${removedIds().join(",")}]`
 	);
 
 	// ── 磁盘占用视图（只读，扫整个 sessions 根） ─────────────────────────

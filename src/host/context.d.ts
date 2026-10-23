@@ -46,6 +46,13 @@ export interface HostContext {
 		};
 	};
 	workspaceRegistry: WorkspaceRegistryLike;
+	/**
+	 * Cordis 的全局事件总线（`ctx.emit`，不是某个服务独有的面）。
+	 *
+	 * 插件需要它只为发一条 DSH 自己的移除通知：`api-session/removed`
+	 * （见 `session-manager.ts` 的 `announceRemoved()`）。
+	 */
+	emit(name: string, ...args: unknown[]): void;
 	effect(callback: () => unknown, label?: string): unknown;
 	waterfall(name: string, payload: { sessionId: string }, fallback: () => Promise<unknown>): Promise<unknown>;
 	logger?: { warn(message: string): void };
