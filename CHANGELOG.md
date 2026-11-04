@@ -7,6 +7,20 @@
 > `scripts/release.mjs` 会按 `## [<版本>]` 这个标题格式取出对应小节，作为 GitHub Release 的正文 ——
 > 发版时把 `Unreleased` 改成 `## [X.Y.Z] - YYYY-MM-DD` 再提交即可。
 
+## [0.3.3] - 2026-11-04
+
+### 修复
+
+- **适配 DSH 0.2.2（`0.2.2-rc.1`）**：`engines.dsh` 是硬闸，0.3.2 声明的 `>=0.2.0-rc.2 <0.2.2-0`
+  不认 `0.2.2-rc.1`，profile 启动会整条拒绝该插件，插件管理里只留一句
+  `dsh-session-curator@0.3.2 is incompatible with dsh 0.2.2-rc.1`。这次把上界放宽到
+  `>=0.2.0-rc.2 <0.2.3-0`。**插件代码本身不需要改动**：用本机 `app.asar` 里的
+  `0.2.2-rc.1` 跑 `scripts/activation.mjs`，宿主半区正常 ACTIVE、10 条 `/api/session-curator/*`
+  路由全部登记并返回合法信封；同时逐项核对了我们真正依赖的 API 面（`workspaceRegistry`
+  的方法与属性、`connection.fetch` 的注册与共享处理器、五个槽位的名字 / 注册项 / props（六个贡献）、
+  `dsh-client-ui-primitives` 用到的 24 个导出、`__ModuleLoader__.load` 契约、
+  app-boot 的 `engines` / 图标 / locale 读取规则），均未变化。
+
 ## [0.3.2] - 2026-10-23
 
 ### 修复

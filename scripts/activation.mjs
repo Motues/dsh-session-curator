@@ -23,7 +23,7 @@
  *   3. 用真 `Request` 走一遍共享处理器（等价于宿主 `/api` 栅栏之后的路径），要 200 + 合法信封；
  *   4. 登记一条"永远不该被碰到"的 webServer —— 谁把实现改回 `rpc.handle()` 就会撞上它；
  *   5. dispose 插件，断言 10 条路由全部释放；
- *   6. 断言 `engines.dsh` **认得这个正在跑的版本**（见下面的"兼容闸"：0.3.0 就是栽在这上面）。
+ *   6. 断言 `engines.dsh` **认得这个正在跑的版本**（见下面的"兼容闸"：0.3.0 与 0.3.2 都栽在这上面）。
  *
  * 用法：`node scripts/activation.mjs`
  *   找不到 `app.asar` 时打印 SKIP 并以 0 退出；可用 `$env:DSH_APP_ASAR` 指定路径。
@@ -410,10 +410,13 @@ if (manifestPath !== undefined) {
 	/**
 	 * 兼容闸：`engines.dsh` 认得**正在跑的**这个 DSH 吗。
 	 *
-	 * 这是 0.3.0 在 dsh 0.2.1-rc.2 上翻车的**唯一**原因 —— profile startup 读到
+	 * 这是 0.3.0 在 dsh 0.2.1-rc.2、0.3.2 在 dsh 0.2.2-rc.1 上翻车的**唯一**原因 ——
+	 * profile startup 读到
 	 *
 	 *     Plugin dsh-session-curator@0.3.0 is incompatible with dsh 0.2.1-rc.2:
 	 *     requirements {"engines.dsh":">=0.2.0-rc.2 <0.2.1-0"}
+	 *     Plugin dsh-session-curator@0.3.2 is incompatible with dsh 0.2.2-rc.1:
+	 *     requirements {"engines.dsh":">=0.2.0-rc.2 <0.2.2-0"}
 	 *
 	 * 就把整条 entry 拒之门外（宿主半区与客户端半区一起消失），界面上看不出任何插件痕迹：
 	 * 插件管理页只是不挂它，`cordis_inspect` 里查不到，槽位里也没有我们的贡献。
