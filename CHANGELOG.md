@@ -7,6 +7,41 @@
 > `scripts/release.mjs` 会按 `## [<版本>]` 这个标题格式取出对应小节，作为 GitHub Release 的正文 ——
 > 发版时把 `Unreleased` 改成 `## [X.Y.Z] - YYYY-MM-DD` 再提交即可。
 
+## [0.3.4] - 2026-12-12
+
+### 修复
+
+- **适配 DSH 0.3.0（`0.3.0-rc.1`）**：`engines.dsh` 是硬闸，0.3.3 声明的 `>=0.2.0-rc.2 <0.2.3-0`
+  不认 `0.3.0-rc.1`，profile 启动会整条拒绝该插件（宿主半区与客户端半区一起消失，
+  界面上看不出任何插件痕迹），所以升级 DSH 后插件就不见了。这次把上界放宽到
+  `>=0.2.0-rc.2 <0.3.1-0`：按 `dsh-app-boot` 自己的 `satisfies(…, { includePrerelease: true })`
+  演算，`0.3.0` 的整条预发布线和正式的 `0.3.0` 都落在范围内，`0.3.1` 及其预发布被挡在外面。
+  **插件代码本身不需要改动**：用本机 `app.asar` 里的 `0.3.0-rc.1` 跑 `scripts/activation.mjs`，
+  宿主半区正常 ACTIVE、10 条 `/api/session-curator/*` 路由全部登记并返回合法信封，
+  19 条断言里只有 `engines.dsh` 那条红。
+
+### 内部
+
+- 逐项核对了 0.2.2 与 0.3.0-rc.1 两边我们真正依赖的 API 面，**均未变化**：
+  - 宿主侧：`workspaceRegistry` 的全部方法与属性（`archiveSession` / `unarchiveSession` /
+    `pinSession` / `unpinSession` / `list()` / `archivedSessionIds` / `pinnedSessionIds` /
+    `detachSession`）、`workspace/session-activity` 瀑布的形状、`api-session/removed` 这条 relay；
+  - 磁盘布局：`sessions/<slug>/<sessionId>/` 与 `storages/session_projcache/sessions/<id>.json`
+    的路径没变（会话文件仍是 `<id>/session.v4.jsonl.zstd`，插件只 `stat` 目录、不解析会话内容）；
+  - 客户端侧：五个槽位（`sidebar.workspaces.session.menu.item`、`shell.overlay`、`settings.section`、
+    `sidebar.session.row.hover`、`sidebar.workspaces.session.row.action`）都还在，`replaceRisk` 均为
+    `none`（可叠加），注册项仍是 `id` / `order` / `label` / `locale`；`ctx.slots.entries()` /
+    `inject()` / `register()` 与 `locale.register(ns, dicts)` / `bind(ns)` 的签名不变；
+  - `dsh-client-ui-primitives` 用到的 9 个组件与 15 个图标全部仍在导出里（`ui-primitives`
+    在 0.2.3-alpha.2 改成 `immediately` 动态插件包，但 DSH 保留了「`require` 包根等于
+    `require` 包根/`client`」的浏览器兼容承诺，本插件的束不用改 specifier）；
+  - `window.__ModuleLoader__.load({id, factory})` 契约不变（`meta` 是可选字段，我们的束不提供）；
+  - 我们全部样式都是内联 JS 对象 + `--dsw-alias-*` token，**没有**任何依赖 DSH 生成类名或
+    DOM 层级的 CSS 选择器，所以 0.2.2-rc.2 的 CSS Modules 类名改动、
+    0.2.3-alpha.2 的 list/factory 根元素改动都碰不到本插件；用到的 token 在
+    `dsh-client-ui-theme` 的 `design-platform.css` / `base.css` 里仍全部定义。
+- `AGENTS.md` 的兼容性一行同步成新的 `engines.dsh`。
+
 ## [0.3.3] - 2026-11-04
 
 ### 修复
