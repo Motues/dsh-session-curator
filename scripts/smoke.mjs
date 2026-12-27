@@ -18,12 +18,14 @@
  * `snapshot` 会真实读取 `<DSH_HOME>`（会话目录、投影缓存），所以这条路径上的
  * 扫描、标题/cwd 投影、体积统计、错误信封与入参归一化都会被覆盖。
  *
- * 最后一段换到**临时 DSH_HOME**，用一个按 `dsh-workspace` 真实语义最小化实现的假 registry
- * 真跑一遍 `delete`（物理删除），断言的是"删除之后会话目录必须真的没了，而且归档 / 置顶 /
- * 工作区三处记账也必须清干净"——后者是"删掉之后 archivedSessionIds 里还留着 id、DSH 一直
- * 以为它归档着"那种永久幽灵的回归测试。删除成功还必须发 `api-session/removed`：客户端那份
- * 会话清单是连接时的快照，少了这条事件，被摘掉工作区记账的旧行会从原分组掉进 **未分组**
- * （"删掉的会话出现在侧边栏未分类里"的回归测试）；被拒绝的项一条都不许发。
+ * 最后两段都换到**临时 DSH_HOME**：
+ *   - 旧版（DSH 0.2 / 0.3）没有 `workspaceRegistry.deleteSession()`，继续验证插件自己清
+ *     归档 / 置顶 / 工作区三处记账再删目录的回退路径（"删掉之后 archivedSessionIds 里还留着 id、
+ *     DSH 一直以为它归档着"那种永久幽灵的回归测试）；以及 `Workspace.path` 的旧目录回退。
+ *   - DSH 0.4+ 的新路径：工作区目录来自 `environments.mainDirectory()`，删除调用官方
+ *     `deleteSession()`（写锁 / 停活动 / 级联子会话 / 记账清理都由它负责），插件只保留前置拒绝、
+ *     清理投影缓存并通知客户端。删除成功必须发 `api-session/removed`（客户端那份会话清单是
+ *     连接时的快照，少了它旧行会从原分组掉进 **未分组**）；被拒绝的项一条都不许发。
  *
  * 用法：`node scripts/smoke.mjs`（可用 `DSH_HOME` 指定别的 home）。
  */
@@ -61,9 +63,14 @@ async function readWorkspaceTable() {
 
 const raw = await readWorkspaceTable();
 const tables = (raw.tables && raw.tables.workspaces) || {};
+const environmentsTable = (raw.tables && raw.tables.environments) || {};
 const workspaces = Object.entries(tables).map(([id, row]) => ({
 	id,
-	path: row.path,
+	// DSH 0.4 的 workspace 存储域 v3 把目录挪到默认环境里；保留 row.path 以覆盖旧版文件。
+	path:
+		row.path ??
+		(row.defaultEnvironmentId !== undefined ? environmentsTable[row.defaultEnvironmentId]?.resources?.[0]?.path : undefined),
+	defaultEnvironmentId: row.defaultEnvironmentId,
 	title: row.title,
 	sessionIds: Array.isArray(row.sessionIds) ? row.sessionIds : []
 }));
@@ -72,6 +79,13 @@ const registry = {
 	archivedSessionIds: (raw.global && raw.global.archivedSessionIds) || [],
 	pinnedSessionIds: (raw.global && raw.global.pinnedSessionIds) || [],
 	list: () => workspaces,
+	environments: {
+		mainDirectory(id) {
+			const path = environmentsTable[id]?.resources?.[0]?.path;
+			if (typeof path !== "string" || path === "") throw new Error(`no environment directory for ${id}`);
+			return path;
+		}
+	},
 	resolveByPath: async (path) => workspaces.find((workspace) => workspace.path === path)
 };
 
@@ -454,6 +468,13 @@ try {
 
 	check("an archived session is hidden from the sidebar beforehand", bucketOf(ARCHIVED) === "archived", bucketOf(ARCHIVED));
 
+	// 旧版 DSH 的工作区只有 path（没有 environments）：投影缓存缺 cwd 时也要能从那里补回来。
+	await writeFile(
+		projCacheOf(ORDINARY),
+		JSON.stringify({ record: { rows: { title: { val: "普通会话" } }, identity: { createdAt: 1 } } }),
+		"utf8"
+	);
+
 	// ── describe：单个会话的事实，侧边栏 hover 卡片的数据源 ───────────────
 	const described = await plugin.invoke("describe", { ids: [ORDINARY] });
 	check(
@@ -466,6 +487,11 @@ try {
 			described.value.bytes > 0 &&
 			described.value.files === 1 &&
 			described.value.onDisk === true,
+		JSON.stringify(described.value ?? described.error)
+	);
+	check(
+		"describe falls back to the legacy Workspace.path when the projection has no cwd",
+		described.ok === true && described.value.cwd === SMOKE_CWD,
 		JSON.stringify(described.value ?? described.error)
 	);
 	check(
@@ -672,6 +698,155 @@ try {
 	if (realSessionId === undefined) delete process.env.DSH_SESSION_ID;
 	else process.env.DSH_SESSION_ID = realSessionId;
 	await rm(tempHome, { recursive: true, force: true });
+}
+
+// ── DSH 0.4：默认环境目录 + 官方 deleteSession 新路径 ─────────────────────
+console.log("\n── DSH 0.4 环境目录与官方删除语义（临时 DSH_HOME） ──");
+const v4RealHome = process.env.DSH_HOME;
+const v4Home = await mkdtemp(join(tmpdir(), "dsh-curator-smoke-v4-"));
+const V4_SLUG = "--C-Data-Smoke-V4--";
+const V4_ARCHIVED = "session-smoke-v4-archived";
+const V4_CHILD = "session-smoke-v4-child";
+const V4_ACTIVE = "session-smoke-v4-active";
+const v4DirOf = (sessionId) => join(v4Home, "sessions", V4_SLUG, sessionId);
+const v4ProjCacheOf = (sessionId) => join(v4Home, "storages", "session_projcache", "sessions", `${sessionId}.json`);
+
+async function seedV4Session(sessionId, title, withProjection = true) {
+	await mkdir(v4DirOf(sessionId), { recursive: true });
+	await writeFile(join(v4DirOf(sessionId), "session.v4.jsonl.zstd"), "{}\n", "utf8");
+	if (!withProjection) return;
+	await mkdir(dirname(v4ProjCacheOf(sessionId)), { recursive: true });
+	await writeFile(
+		v4ProjCacheOf(sessionId),
+		JSON.stringify({ record: { rows: { title: { val: title } }, identity: { cwd: SMOKE_CWD, createdAt: 1 } } }),
+		"utf8"
+	);
+}
+
+try {
+	process.env.DSH_HOME = v4Home;
+	await seedV4Session(V4_ARCHIVED, "V4 归档根会话");
+	await seedV4Session(V4_CHILD, "V4 子会话");
+	// 故意不写投影缓存：标题与 cwd 都必须回退到工作区（DSH 0.4 只有环境里才有目录）。
+	await seedV4Session(V4_ACTIVE, "", false);
+
+	const v4Workspace = {
+		id: "ws-smoke-v4",
+		defaultEnvironmentId: "env-smoke-v4",
+		title: "Smoke",
+		sessionIds: [V4_ARCHIVED, V4_CHILD, V4_ACTIVE],
+		async detachSession(sessionId) {
+			this.sessionIds = this.sessionIds.filter((value) => value !== sessionId);
+		}
+	};
+	const deleteCalls = [];
+	const v4Registry = {
+		workspaces: [v4Workspace],
+		archivedSessionIds: [V4_ARCHIVED],
+		pinnedSessionIds: [],
+		environments: {
+			mainDirectory(id) {
+				if (id !== "env-smoke-v4") throw new Error(`no environment directory for ${String(id)}`);
+				return SMOKE_CWD;
+			}
+		},
+		list() {
+			return this.workspaces;
+		},
+		async resolveByPath(path) {
+			return path === SMOKE_CWD ? v4Workspace : undefined;
+		},
+		async deleteSession(sessionId) {
+			deleteCalls.push({
+				sessionId,
+				archivedAtCall: [...this.archivedSessionIds],
+				workspaceIdsAtCall: [...v4Workspace.sessionIds],
+				dirAtCall: existsSync(v4DirOf(sessionId))
+			});
+			if (sessionId !== V4_ARCHIVED) throw new Error(`unexpected official delete call for ${sessionId}`);
+			// 最小化模拟 DSH 0.4 的官方删除：根会话 + 子会话一起删，并清掉持久化 / 记账。
+			const gone = [V4_ARCHIVED, V4_CHILD];
+			for (const id of gone) {
+				await rm(v4DirOf(id), { recursive: true, force: true });
+				this.archivedSessionIds = this.archivedSessionIds.filter((value) => value !== id);
+				this.pinnedSessionIds = this.pinnedSessionIds.filter((value) => value !== id);
+			}
+			v4Workspace.sessionIds = v4Workspace.sessionIds.filter((id) => !gone.includes(id));
+			return gone;
+		}
+	};
+	const v4Plugin = mount(v4Registry, [V4_ACTIVE]);
+	const v4RemovedIds = () => v4Plugin.events.filter((entry) => entry.event === "api-session/removed").map((entry) => entry.args[0]);
+
+	const activeDetail = await v4Plugin.invoke("describe", { ids: [V4_ACTIVE] });
+	check(
+		"DSH 0.4 workspace directory comes from environments.mainDirectory when the projection is missing",
+		activeDetail.ok === true &&
+			activeDetail.value.cwd === SMOKE_CWD &&
+			activeDetail.value.workspaceTitle === "Smoke" &&
+			activeDetail.value.title === "Smoke",
+		JSON.stringify(activeDetail.value ?? activeDetail.error)
+	);
+
+	const v4Deleted = await v4Plugin.invoke("delete", { ids: [V4_ARCHIVED] });
+	const v4Steps = v4Deleted.value.results[0]?.steps ?? [];
+	check(
+		"DSH 0.4 deletion succeeds through the official registry.deleteSession",
+		v4Deleted.value.results[0]?.ok === true &&
+			deleteCalls.length === 1 &&
+			deleteCalls[0].sessionId === V4_ARCHIVED &&
+			deleteCalls[0].dirAtCall === true,
+		JSON.stringify(v4Deleted.value.results[0])
+	);
+	check(
+		"the official delete runs before the plugin touches archive or workspace bookkeeping",
+		deleteCalls[0]?.archivedAtCall.includes(V4_ARCHIVED) === true &&
+			deleteCalls[0]?.workspaceIdsAtCall.includes(V4_ARCHIVED) === true &&
+			!v4Steps.includes("unarchive") &&
+			!v4Steps.includes("detach"),
+		`steps=[${v4Steps.join(",")}] archivedAtCall=[${deleteCalls[0]?.archivedAtCall.join(",")}]`
+	);
+	check(
+		"the official deletion reports the root and announces every removed id",
+		["delete", "removed", `removed:${V4_CHILD}`].every((step) => v4Steps.includes(step)),
+		`steps=[${v4Steps.join(",")}]`
+	);
+	check(
+		"the client receives api-session/removed for the root and its deleted descendant",
+		[V4_ARCHIVED, V4_CHILD].every((id) => v4RemovedIds().includes(id)),
+		`removed=[${v4RemovedIds().join(",")}]`
+	);
+	check(
+		"root and descendant directories plus both projection caches are gone",
+		!existsSync(v4DirOf(V4_ARCHIVED)) &&
+			!existsSync(v4DirOf(V4_CHILD)) &&
+			!existsSync(v4ProjCacheOf(V4_ARCHIVED)) &&
+			!existsSync(v4ProjCacheOf(V4_CHILD)),
+		`dirs=[${existsSync(v4DirOf(V4_ARCHIVED))},${existsSync(v4DirOf(V4_CHILD))}] caches=[${existsSync(v4ProjCacheOf(V4_ARCHIVED))},${existsSync(v4ProjCacheOf(V4_CHILD))}]`
+	);
+	check(
+		"the official delete removes archive and workspace accounting for the deleted ids",
+		!v4Registry.archivedSessionIds.includes(V4_ARCHIVED) &&
+			!v4Workspace.sessionIds.includes(V4_ARCHIVED) &&
+			!v4Workspace.sessionIds.includes(V4_CHILD),
+		`archived=[${v4Registry.archivedSessionIds.join(",")}] workspace=[${v4Workspace.sessionIds.join(",")}]`
+	);
+
+	const v4Blocked = await v4Plugin.invoke("delete", { ids: [V4_ACTIVE] });
+	check(
+		"a running session is still refused before the official deleteSession is called",
+		v4Blocked.value.results[0]?.ok === false &&
+			String(v4Blocked.value.results[0]?.reason).includes("正在运行") &&
+			deleteCalls.length === 1 &&
+			existsSync(join(v4DirOf(V4_ACTIVE), "session.v4.jsonl.zstd")),
+		JSON.stringify(v4Blocked.value.results[0])
+	);
+	check("a refused session is not announced as removed", !v4RemovedIds().includes(V4_ACTIVE), `removed=[${v4RemovedIds().join(",")}]`);
+	for (const dispose of v4Plugin.disposers.splice(0)) await dispose();
+} finally {
+	if (v4RealHome === undefined) delete process.env.DSH_HOME;
+	else process.env.DSH_HOME = v4RealHome;
+	await rm(v4Home, { recursive: true, force: true });
 }
 
 // ── 卸载：路由要跟着 fiber 一起摘掉 ──────────────────────────────────────

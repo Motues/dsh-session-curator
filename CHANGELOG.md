@@ -7,6 +7,47 @@
 > `scripts/release.mjs` 会按 `## [<版本>]` 这个标题格式取出对应小节，作为 GitHub Release 的正文 ——
 > 发版时把 `Unreleased` 改成 `## [X.Y.Z] - YYYY-MM-DD` 再提交即可。
 
+## [0.3.5] - 2026-12-27
+
+### 修复
+
+- **适配 DSH 0.4.0（`0.4.0-rc.1`）**：`engines.dsh` 是硬闸，0.3.4 声明的
+  `>=0.2.0-rc.2 <0.3.1-0` 不认 `0.4.0-rc.1`，profile 启动会整条拒绝该插件，
+  插件管理里只剩一个启用但没有行的空壳。这次把上界放宽到
+  `>=0.2.0-rc.2 <0.4.1-0`，仍保留下界以内的旧版支持。
+- **工作区目录改从默认环境读取**：DSH 0.4 的 `workspace` 存储域升到 v3，
+  `Workspace.path` 已移除，主目录改为
+  `workspaceRegistry.environments.mainDirectory(workspace.defaultEnvironmentId)`。
+  投影缓存缺少 `cwd` 时，快照与 hover 卡片仍能显示会话原来的目录和分组标题；
+  旧版没有 `environments` 时继续退回 `Workspace.path`。
+- **物理删除在 0.4+ 改用官方 `workspaceRegistry.deleteSession()`**：由 DSH 负责停止相关工作、
+  等待写锁释放、级联删除子会话 / 侧对话，并清掉持久化、归档、置顶与工作区记账。
+  插件仍在调用前拒绝正在运行及当前正在使用的会话；删除成功后为根会话和每个被删子会话
+  发送 `api-session/removed`，并清掉对应投影缓存。旧版 DSH 没有该接口时，继续走原来的
+  “手工清三处记账再删目录”回退路径。
+
+### 内部
+
+- 按 `0.4.0-rc.1` 的升级指南与真实源码核对了一遍实际用到的 API 面：
+  - 适用指南：`v0.4.0-alpha.1/workspace-environment`（已按上文迁移）、
+    `v0.4.0-alpha.2/workspace-session-stop-session-ids`（只影响
+    `workspace/session-stop` 监听器 / 用它停活动的删除实现；本插件改为调用官方删除，不监听它）。
+    其余指南不涉及本插件使用的包、服务、事件或槽位（例如 `workspace-client-environments`
+    只影响 `IWorkspaces` / `workspace/follow` 消费方，本插件两者都不用）。
+  - 宿主侧 `connection.fetch.register()` / 共享信封、`workspaceRegistry` 的
+    `list` / `archiveSession` / `unarchiveSession` / `pinSession` / `unpinSession` /
+    `archivedSessionIds` / `pinnedSessionIds` / `detachSession`、`workspace/session-activity`
+    瀑布形状、`api-session/removed` 的远程转发白名单都未变；会话目录布局
+    `sessions/<slug>/<id>/session.v4.jsonl.zstd` 与投影缓存
+    `storages/session_projcache/sessions/<id>.json` 仍在原位（真实 DSH_HOME 已只读确认）。
+  - 客户端侧五个槽位与注册项 / owner props 仍在；`dsh-client-ui-primitives` 的 9 个组件与
+    15 个图标、locale 的 `register(ns, dicts)` / `bind(ns)`、`__ModuleLoader__.load({id, factory})`
+    契约以及与 `/client` 子路径等价的原包名解析都仍然成立；本次没有改客户端代码。
+- `scripts/smoke.mjs` 新增两份临时 DSH_HOME 的回归断言：旧版 `Workspace.path` / 手工删除回退，
+  以及 0.4 的 `environments.mainDirectory` / 官方删除（根 + 子会话通知、投影缓存、拒绝运行中）。
+  当前自检计数：artifact 8/8、client 172/172、smoke 76/76、activation 19/19。
+- `AGENTS.md` 的兼容性范围与删除语义同步到本次实现。
+
 ## [0.3.4] - 2026-12-12
 
 ### 修复

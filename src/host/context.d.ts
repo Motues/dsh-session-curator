@@ -8,12 +8,23 @@
  */
 import type { Endpoint, EndpointPayload, OpenTarget } from "../shared/protocol.js";
 
+/**
+ * DSH 0.4 起工作区不再自带目录，而是通过默认环境读取主目录；
+ * 这里只声明插件真正用到的 `mainDirectory()`。
+ */
+export interface WorkspaceEnvironmentStoreLike {
+	mainDirectory(id: unknown): string;
+}
+
 /** `ctx.workspaceRegistry.list()` / `resolveByPath()` 给出的工作区。 */
 export interface WorkspaceLike {
 	id: unknown;
-	path: string;
+	/** DSH 0.2–0.3 的字段（工作区自己记一个目录）；DSH 0.4 起已移除。 */
+	path?: string;
+	/** DSH 0.4+ 的默认环境 id；其主目录由 `environments.mainDirectory()` 读取。 */
+	defaultEnvironmentId?: unknown;
 	title: string;
-	sessionIds?: string[];
+	sessionIds?: readonly string[];
 	attachSession?(sessionId: string): Promise<unknown>;
 	detachSession?(sessionId: string): Promise<unknown>;
 }
@@ -21,12 +32,16 @@ export interface WorkspaceLike {
 /** 归档 / 置顶 / 工作区记账的唯一来源（官方 `workspaceRegistry` 服务）。 */
 export interface WorkspaceRegistryLike {
 	list(): WorkspaceLike[];
-	readonly archivedSessionIds: string[];
-	readonly pinnedSessionIds: string[];
+	readonly archivedSessionIds: readonly string[];
+	readonly pinnedSessionIds: readonly string[];
 	archiveSession(sessionId: string, options?: { stopActivity?: boolean }): Promise<unknown>;
 	unarchiveSession(sessionId: string): Promise<unknown>;
 	pinSession(sessionId: string): Promise<unknown>;
 	unpinSession(sessionId: string): Promise<unknown>;
+	/** DSH 0.4+ 的官方物理删除：停活动、持写锁、级联子会话并清干净各处记账；旧版没有。 */
+	deleteSession?(sessionId: string): Promise<readonly string[]>;
+	/** DSH 0.4+ 的默认环境存储；旧版没有。 */
+	environments?: WorkspaceEnvironmentStoreLike;
 	resolveByPath(path: string): Promise<WorkspaceLike | undefined>;
 }
 

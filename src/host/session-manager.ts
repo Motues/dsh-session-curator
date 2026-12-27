@@ -105,6 +105,34 @@ export class SessionManager {
 	}
 
 	/**
+	 * 工作区的显示目录。
+	 *
+	 * DSH 0.4 起 `Workspace.path` 被移除：工作区改为拥有一个环境，目录要从
+	 * `workspaceRegistry.environments.mainDirectory(workspace.defaultEnvironmentId)` 读。
+	 * 旧版（0.2 / 0.3）没有 `environments`，继续退回 `workspace.path`，这样同一个包还能
+	 * 服务 `engines.dsh` 声明范围内的老用户。这里只是快照缺失 `cwd` 时的兜底展示值，
+	 * 读不到就回 null（交给客户端按 workspaceId / 未知目录处理），不能让整个快照失败。
+	 */
+	private workspaceDirectory(workspace: WorkspaceLike): string | null {
+		const environmentId = workspace.defaultEnvironmentId;
+		const environments = this.registry.environments;
+		if (
+			environmentId !== undefined &&
+			environmentId !== null &&
+			environments !== undefined &&
+			typeof environments.mainDirectory === "function"
+		) {
+			try {
+				const directory = environments.mainDirectory(environmentId);
+				if (typeof directory === "string" && directory !== "") return directory;
+			} catch {
+				// 环境记录缺失或存储损坏时退回旧字段 / null，让其余会话照常显示。
+			}
+		}
+		return typeof workspace.path === "string" && workspace.path !== "" ? workspace.path : null;
+	}
+
+	/**
 	 * 告诉所有已连接的客户端"这个会话已经不在清单里了"。
 	 *
 	 * ── 为什么必须发（这是"删掉的会话出现在侧边栏未分类区"的根因）──
@@ -151,7 +179,7 @@ export class SessionManager {
 		return {
 			sessionId,
 			title: projection.title ?? (workspace ? workspace.title : null) ?? sessionId,
-			cwd: projection.cwd ?? (workspace ? workspace.path : null),
+			cwd: projection.cwd ?? (workspace ? this.workspaceDirectory(workspace) : null),
 			createdAt: projection.createdAt ?? null,
 			workspaceId: workspace ? String(workspace.id) : null,
 			workspaceTitle: workspace ? workspace.title : null,
